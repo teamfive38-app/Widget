@@ -1,52 +1,32 @@
 import SwiftUI
 import WidgetKit
 
-// WidgetKit n'anime pas les GIF : on fournit une timeline d'entrées,
-// une par frame, que le système affiche à leur date.
-// iOS ne garantit pas une précision sous la seconde → 1 s min. par frame.
+// Animation fluide sans timeline :
+// toutes les frames sont empilées, chacune masquée par un secteur angulaire géant
+// qui tourne comme une aiguille d'horloge (1 tour = durée du GIF).
+// Le centre de rotation est placé très loin sous le widget : vu du widget,
+// chaque secteur ressemble à une bande qui le recouvre entièrement pendant
+// le délai de sa frame, puis laisse la place à la suivante.
 
 struct GifEntry: TimelineEntry {
     let date: Date
-    let frameIndex: Int?   // nil = aucun GIF enregistré
+    let metadata: GifMetadata?   // nil = aucun GIF enregistré
 }
 
 struct GifProvider: TimelineProvider {
-    /// Intervalle minimum entre deux frames affichées.
-    private let minInterval: TimeInterval = 1
-    /// Plafond d'entrées par timeline (limite mémoire / budget du système).
-    private let maxEntries = 300
-
     func placeholder(in context: Context) -> GifEntry {
-        GifEntry(date: .now, frameIndex: nil)
+        GifEntry(date: .now, metadata: nil)
     }
 
     func getSnapshot(in context: Context, completion: @escaping (GifEntry) -> Void) {
-        completion(GifEntry(date: .now, frameIndex: GifStore.loadMetadata() == nil ? nil : 0))
+        completion(GifEntry(date: .now, metadata: GifStore.loadMetadata()))
     }
 
+    /// Une seule entrée : l'animation est portée par la rotation, pas par la timeline.
+    /// L'app recharge le widget quand le GIF change.
     func getTimeline(in context: Context, completion: @escaping (Timeline<GifEntry>) -> Void) {
-        guard let meta = GifStore.loadMetadata(), meta.frameCount > 0 else {
-            completion(Timeline(entries: [GifEntry(date: .now, frameIndex: nil)], policy: .never))
-            return
-        }
-
-        // GIF à 1 frame : image fixe
-        if meta.frameCount == 1 {
-            completion(Timeline(entries: [GifEntry(date: .now, frameIndex: 0)], policy: .never))
-            return
-        }
-
-        // Boucle sur les frames en respectant les délais (≥ minInterval)
-        var entries: [GifEntry] = []
-        var date = Date.now
-        var index = 0
-        while entries.count < maxEntries {
-            entries.append(GifEntry(date: date, frameIndex: index))
-            date += max(meta.delays[index], minInterval)
-            index = (index + 1) % meta.frameCount
-        }
-        // Nouvelle timeline demandée à la fin de la boucle
-        completion(Timeline(entries: entries, policy: .atEnd))
+        let entry = GifEntry(date: .now, metadata: GifStore.loadMetadata())
+        completion(Timeline(entries: [entry], policy: .never))
     }
 }
 
@@ -54,10 +34,13 @@ struct GifWidgetView: View {
     let entry: GifEntry
 
     var body: some View {
-        if let index = entry.frameIndex, let image = GifStore.loadFrame(index) {
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFill()
+        if let meta = entry.metadata, meta.frameCount > 0 {
+            let frames = (0..<meta.frameCount).compactMap(GifStore.loadFrame)
+            if frames.count == meta.frameCount, frames.count > 1 {
+                AnimatedFrames(frames: frames, delays: meta.delays)
+            } else if let first = frames.first {
+                frameImage(first)
+            }
         } else {
             VStack(spacing: 8) {
                 Image(systemName: "photo")
@@ -71,6 +54,73 @@ struct GifWidgetView: View {
     }
 }
 
+private func frameImage(_ image: UIImage) -> some View {
+    Image(uiImage: image)
+        .resizable()
+        .scaledToFill()
+}
+
+struct AnimatedFrames: View {
+    let frames: [UIImage]
+    let delays: [Double]
+
+    private var total: Double { delays.reduce(0, +) }
+
+    var body: some View {
+        GeometryReader { geo in
+            let size = geo.size
+            ZStack {
+                ForEach(frames.indices, id: \.self) { i in
+                    frameImage(frames[i])
+                        .frame(width: size.width, height: size.height)
+                        .clipped()
+                        .mask(mask(for: i, in: size))
+                }
+            }
+        }
+    }
+
+    /// Masque de la frame i : secteur de [start, start + sweep] degrés.
+    private func mask(for index: Int, in size: CGSize) -> some View {
+        let start = delays[..<index].reduce(0, +) / total * 360
+        let sweep = delays[index] / total * 360
+        let minSweep = (delays.min() ?? 0) / total * 360
+        let diag = (size.width * size.width + size.height * size.height).squareRoot()
+
+        // Distance du centre de rotation : assez loin pour que le bord d'un secteur
+        // traverse le widget en ~1/4 de la frame la plus courte (transition nette).
+        let distance = min(diag * 4 / (minSweep * .pi / 180), 200_000)
+        let radius = distance + diag
+
+        return Sector(start: start, sweep: sweep)
+            .frame(width: radius * 2, height: radius * 2)
+            .clockRotation(period: total)
+            .offset(y: distance)          // centre de rotation sous le widget
+            .frame(width: size.width, height: size.height)
+    }
+}
+
+/// Secteur angulaire mesuré depuis « midi », dans le sens antihoraire.
+/// Une rotation horaire de θ l'amène sur midi quand θ ∈ [start, start + sweep].
+struct Sector: Shape {
+    let start: Double
+    let sweep: Double
+
+    func path(in rect: CGRect) -> Path {
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let overlap = 0.02   // léger recouvrement : évite une ligne de jointure visible
+        var path = Path()
+        path.move(to: center)
+        path.addArc(center: center,
+                    radius: rect.width / 2,
+                    startAngle: .degrees(-90 - start - sweep - overlap),
+                    endAngle: .degrees(-90 - start + overlap),
+                    clockwise: false)
+        path.closeSubpath()
+        return path
+    }
+}
+
 struct GifWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: "GifWidget", provider: GifProvider()) { entry in
@@ -78,7 +128,7 @@ struct GifWidget: Widget {
                 .containerBackground(.black, for: .widget)
         }
         .configurationDisplayName("GIF Widget")
-        .description("Affiche ton GIF sur l'écran d'accueil.")
+        .description("Affiche ton GIF animé sur l'écran d'accueil.")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge, .systemExtraLarge])
         .contentMarginsDisabled()   // image bord à bord
     }

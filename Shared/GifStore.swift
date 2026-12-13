@@ -14,8 +14,15 @@ struct GifMetadata: Codable {
 enum GifStore {
     static let appGroup = "group.com.example.gifwidget"
 
-    /// Taille max d'une frame : le widget est limité à ~30 Mo de RAM.
-    static let maxPixelSize: CGFloat = 600
+    // Le widget charge toutes les frames en même temps et reste limité à ~30 Mo de RAM :
+    // on plafonne le nombre de frames et on adapte leur taille à ce nombre.
+    static let maxFrames = 60
+    static let memoryBudget: Double = 16_000_000   // octets, frames décodées en RGBA
+
+    static func pixelSize(forFrameCount n: Int) -> CGFloat {
+        let side = (memoryBudget / 4 / Double(max(n, 1))).squareRoot()
+        return CGFloat(min(max(side, 160), 500))
+    }
 
     static var container: URL {
         FileManager.default
@@ -44,19 +51,24 @@ enum GifStore {
         try? fm.removeItem(at: container)
         try fm.createDirectory(at: container, withIntermediateDirectories: true)
 
+        // Trop de frames : on en garde 1 sur `step`, en cumulant les délais sautés
+        let step = Int((Double(count) / Double(maxFrames)).rounded(.up))
+        let kept = Int((Double(count) / Double(step)).rounded(.up))
+
         // Miniature générée par ImageIO : décode directement à la bonne taille
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+            kCGImageSourceThumbnailMaxPixelSize: pixelSize(forFrameCount: kept)
         ]
 
         var delays: [Double] = []
-        for i in 0..<count {
+        for i in stride(from: 0, to: count, by: step) {
             guard let cg = CGImageSourceCreateThumbnailAtIndex(source, i, options as CFDictionary),
                   let png = UIImage(cgImage: cg).pngData() else { continue }
             try png.write(to: frameURL(delays.count), options: .atomic)
-            delays.append(frameDelay(source: source, index: i))
+            let delay = (i..<min(i + step, count)).reduce(0) { $0 + frameDelay(source: source, index: $1) }
+            delays.append(delay)
         }
         guard !delays.isEmpty else { throw GifError.invalidData }
 

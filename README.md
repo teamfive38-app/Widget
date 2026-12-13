@@ -21,7 +21,11 @@ Dans Xcode :
 1. Ouvrir l'app, choisir un GIF (Photos ou Fichiers).
 2. Appui long sur l'écran d'accueil → `+` → « GIF Widget ».
 
-## Limite
+## Animation
 
-WidgetKit n'anime pas les GIF. Le widget affiche une frame par entrée de timeline,
-au mieux ~1 frame/seconde : l'animation est saccadée, pas fluide.
+WidgetKit n'anime pas les GIF. Le widget empile les frames et les révèle à tour de rôle
+grâce à `_clockHandRotationEffect`, l'API non documentée des widgets Horloge
+(`GifWidgetExtension/ClockRotation.swift`) : l'animation est continue, au rythme du GIF.
+
+- API privée : risque de refus sur l'App Store et de casse dans une future version d'iOS.
+- Mémoire du widget limitée : 60 frames max, résolution réduite selon le nombre de frames.
